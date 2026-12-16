@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """Shared machinery for the endpoint tests (layer 2).
 
-Elasticsearch is replaced at its two seams — execute_simple_search() and
-execute_quick_search() — so everything downstream of the search is the real
-thing: the real URLconf, the real tastypie resource, the real dehydrate() and
+Elasticsearch is replaced at its three seams — execute_simple_search(),
+execute_quick_search() and fetch_quick_hits() — so everything downstream of the
+search is the real thing, including the ranking of a wildcard top-2: the real URLconf, the real tastypie resource, the real dehydrate() and
 the real serializer, running against the fixture records in a test database.
 
 The fakes record the search they were handed, which lets a test assert both the
@@ -65,15 +65,30 @@ def quick_hit(record, term_string=None, term_type='descriptor'):
 	}
 
 
+def raw_hit(record, term_string=None, term_type='descriptor', language_code='pt-br',
+            preferred='Y', term_id=1):
+	"""What fetch_quick_hits() returns for one term of a record."""
+	return {
+		'identifier': record['identifier'],
+		'term_type': term_type,
+		'term_string': term_string if term_string is not None else record['pt'],
+		'language_code': language_code,
+		'record_preferred_term': preferred,
+		'term_id': term_id,
+	}
+
+
 class FakeElasticsearch(object):
-	"""Stand-in for the two search functions, recording every call."""
+	"""Stand-in for the search functions, recording every call."""
 
 	def __init__(self):
 		self.simple_results = []
 		self.simple_queue = []
 		self.quick_results = []
+		self.quick_hits = []
 		self.simple_calls = []
 		self.quick_calls = []
+		self.fetch_calls = []
 
 	def queue_simple(self, *results):
 		"""Answer consecutive searches differently, as a bool expression needs."""
@@ -86,14 +101,20 @@ class FakeElasticsearch(object):
 			return self.simple_queue.pop(0)
 		return list(self.simple_results)
 
-	def execute_quick_search(self, search_q, sort=None, top_sorted=False):
-		self.quick_calls.append({'search_q': search_q, 'sort': sort, 'top_sorted': top_sorted})
+	def execute_quick_search(self, search_q, sort=None):
+		self.quick_calls.append({'search_q': search_q, 'sort': sort})
 
-		# quickterm searches twice: the top 2 exact matches, then the
-		# alphabetical list. Hand back one queued list per call.
+		# a plain quickterm query searches twice: the top 2 by relevance, then
+		# the alphabetical list. Hand back one queued list per call.
 		if self.quick_results:
 			return list(self.quick_results.pop(0))
 		return []
+
+	def fetch_quick_hits(self, search_q):
+		# a wildcard quickterm query searches once; the resource ranks the
+		# top-2 and builds the alphabetical list from these hits itself
+		self.fetch_calls.append(search_q)
+		return list(self.quick_hits)
 
 	# --- assertions on what reached the cluster ---------------------------
 
@@ -102,6 +123,9 @@ class FakeElasticsearch(object):
 
 	def quick_query(self, index):
 		return self.quick_calls[index]['search_q']['query'].to_dict()
+
+	def fetch_query(self, index):
+		return self.fetch_calls[index]['query'].to_dict()
 
 
 class EndpointTestCase(TestCase):
@@ -125,11 +149,13 @@ class EndpointTestCase(TestCase):
 			patcher.start()
 			self.addCleanup(patcher.stop)
 
-		patcher = mock.patch(
-			'api.thesaurus_quickterm_api.execute_quick_search', side_effect=self.es.execute_quick_search
-		)
-		patcher.start()
-		self.addCleanup(patcher.stop)
+		for target, fake in (
+			('api.thesaurus_quickterm_api.execute_quick_search', self.es.execute_quick_search),
+			('api.thesaurus_quickterm_api.fetch_quick_hits', self.es.fetch_quick_hits),
+		):
+			patcher = mock.patch(target, side_effect=fake)
+			patcher.start()
+			self.addCleanup(patcher.stop)
 
 		# the language list is cached across tests, and the fixture is the
 		# only database the endpoints should see

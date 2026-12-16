@@ -8,3 +8,9 @@
   https://srv.bvsalud.org/decsQuickTerm/search?query=sindrome%20respiratoria
 
   https://decs-api.bvsalud.org/api/thesaurus/quickterm/?query=sindrome%20respiratoria
+- ~~Busca truncada com maiúsculas ou acentos não retorna nada, exemplo: Febre A\*~~ **Resolvido** — as palavras com `*` são convertidas para minúsculas e sem acentos (`fold_wildcard_word`) antes da busca, como o analisador faz com os termos indexados. `Febre A*`, `FEBRE A*` e `febre a*` retornam o mesmo resultado.
+
+  https://srv.bvsalud.org/decsQuickTerm/search?query=Febre%20A*
+- ~~Os dois primeiros termos de uma busca truncada diferem da API antiga, exemplo: febre a\*~~ **Resolvido** — o top 2 de uma busca truncada agora é ordenado como o Lucene clássico da API antiga: norma de comprimento quantizada (só quando há uma palavra sem `*`), português primeiro, identificador do descritor e termo preferido antes dos sinônimos, sem repetidos (`rank_wildcard_head`). Coincide com a API antiga em 14 de 17 consultas do corpus (antes 3). Diferenças conhecidas: `hepatite b*` (termos em francês que a API antiga não tem), `febre*` e `cancer de ma*` (ordem de índice da API antiga que nenhum campo atual reproduz).
+
+  https://srv.bvsalud.org/decsQuickTerm/search?query=febre%20a*

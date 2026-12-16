@@ -100,6 +100,16 @@ class QuickOptionTest(SimpleTestCase):
 			{'wildcard': {'term_string': 'au*'}},
 		])
 
+	def test_wildcard_words_are_folded_and_plain_words_left_to_the_analyzer(self):
+		# a wildcard query is not analyzed, so 'A*' would never match the
+		# lowercased, ascii-folded tokens; 'Febre' goes through 'match'
+		search_q = build('quick', 'Febre A*')
+
+		self.assertEqual(query_of(search_q)['bool']['must'], [
+			{'match': {'term_string': 'Febre'}},
+			{'wildcard': {'term_string': 'a*'}},
+		])
+
 	def test_without_a_language_spanish_from_spain_is_excluded(self):
 		search_q = build('quick', 'abdomen', lang_code=None)
 
@@ -142,6 +152,12 @@ class Prefix103Test(SimpleTestCase):
 				'filter': FILTER_GRAL,
 			}
 		})
+
+	def test_wildcard_words_are_not_folded(self):
+		# 103 is also a /term/ bool prefix, which this feature leaves as it was
+		search_q = build('103', 'Febre A*')
+
+		self.assertIn({'wildcard': {'term_string': 'A*'}}, query_of(search_q)['bool']['must'])
 
 	def test_without_a_language_both_branches_exclude_spanish_from_spain(self):
 		plain = build('103', 'abdomen', lang_code=None)
@@ -284,3 +300,14 @@ class TruncatedWordMustTest(SimpleTestCase):
 
 	def test_empty_text_gives_no_clauses(self):
 		self.assertEqual(truncated_word_must(''), [])
+
+	def test_folding_is_off_by_default(self):
+		self.assertEqual(truncated_word_must('Febre A*')[1].to_dict(),
+		                 {'wildcard': {'term_string': 'A*'}})
+
+	def test_folding_lowercases_and_strips_accents_from_wildcard_words(self):
+		self.assertEqual([q.to_dict() for q in truncated_word_must('Síndrome RESPIRAT* Ção*', fold=True)], [
+			{'match': {'term_string': 'Síndrome'}},
+			{'wildcard': {'term_string': 'respirat*'}},
+			{'wildcard': {'term_string': 'cao*'}},
+		])

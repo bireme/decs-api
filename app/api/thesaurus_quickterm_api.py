@@ -1,6 +1,7 @@
 from django.db.models.functions import Length, Substr
 from django.conf import settings
 
+from tastypie.exceptions import BadRequest
 from tastypie.resources import Resource
 from tastypie.paginator import Paginator
 from tastypie.utils.mime import determine_format
@@ -26,6 +27,26 @@ class NoPaginator(Paginator):
 	def __init__(self, request_data, objects, resource_uri=None, limit=None, offset=0, max_limit=1000,
 	             collection_name='objects'):
 		super(NoPaginator, self).__init__(request_data, objects, resource_uri, limit, offset, max_limit, collection_name)
+
+	def get_limit(self):
+		"""
+		The page size of this request: the 'count' parameter (default 100), capped at the number
+		of items. Computed per request: writing it on the resource's _meta, which every request
+		shares, leaked one request's size into the next, and an empty result came back as
+		count="1000" (tastypie reads a limit of 0 as max_limit).
+		"""
+		if 'limit' in self.request_data:
+			return super(NoPaginator, self).get_limit()
+
+		count = int(self.request_data.get('count', '100'))
+		if count < 0:
+			# as tastypie answers a negative 'limit'
+			raise BadRequest("Invalid count '%s' provided. Please provide a positive integer >= 0." % count)
+		if count == 0:
+			# no cap asked for: the whole list
+			return len(self.objects)
+
+		return min(count, len(self.objects))
 
 	def page(self):
 		output = super(NoPaginator, self).page()
@@ -81,8 +102,7 @@ class QuickTermResource(Resource):
 	def get_search(self, request, **kwargs):
 		self.method_check(request, allowed=['get'])
 
-		#self._meta.limit = request.GET.get('count', '100')
-		count = request.GET.get('count', '100')
+		# the 'count' parameter is applied per request by NoPaginator.get_limit
 
 		# default thesaurus 1 (decs)
 		ths = request.GET.get('ths', '1')
@@ -105,30 +125,23 @@ class QuickTermResource(Resource):
 			if query.find('$') >= 0:
 				query = query.replace('$', '*')
 
-			if query.find('*') >= 0 :
-				query0 = query.replace('*', '')
-			else:
-				query0 = query
-
-			#Get TOP two results (exact term and qualifier)
-			# Pass the wildcard-bearing query (not query0) so truncated searches
-			# keep the '*' and route through the word-by-word '103' wildcard
-			# branch in get_search_q. For non-wildcard queries query == query0.
-			exact_search = get_search_q('103', query, None, status, lang_code, ths)
-			# For wildcard queries the top-2 phase is unscored, so sort it
-			# alphabetically to match the old API's deterministic order.
-			items = execute_quick_search(exact_search, top_sorted=(query.find('*') >= 0))
-
 			quick_search = get_search_q('quick', query, None, status, lang_code, ths)
-			terms_alph = execute_quick_search(quick_search, 'Y' )
+
+			if query.find('*') >= 0:
+				# Truncated search: the top-2 and the alphabetical list match the
+				# same terms, so search once and rank the top-2 from those hits,
+				# the way the old API's Lucene scoring did (rank_wildcard_head).
+				hits = fetch_quick_hits(quick_search)
+				items = rank_wildcard_head(hits, query)
+				terms_alph = quick_items(hits)
+			else:
+				#Get TOP two results (exact term and qualifier), by relevance
+				exact_search = get_search_q('103', query, None, status, lang_code, ths)
+				items = execute_quick_search(exact_search)
+				terms_alph = execute_quick_search(quick_search, 'Y' )
 
 			# Append alphabetical results in full (with duplicates) to match old API behavior
 			items.extend(terms_alph)
-
-			if int(count) < len(items):
-				self._meta.limit = count
-			else:
-				self._meta.limit = len(items)
 
 		self.log_throttled_access(request)
 		# para probar search desde la url

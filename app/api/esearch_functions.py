@@ -1,11 +1,29 @@
 # funciones para la busqueda en ElasticSearch y para parsear expresion bool
 
+import math
+import re
+import struct
+import unicodedata
+
 from elasticsearch.dsl import Q, Search
 from pyparsing import *
 # from django.shortcuts import render
 from django.http import Http404
 
-def truncated_word_must(text):
+
+def fold_wildcard_word(word):
+	"""Normalize a wildcard word the way the index normalized the tokens.
+
+	term_string is analyzed with lowercase + asciifolding (standard_asciifolding
+	in thesaurus/documents.py), but a wildcard query is not analyzed, so 'A*'
+	or 'Síndr*' never matches the stored 'a...' / 'sindr...' tokens. Mirror the
+	analyzer here: lowercase, then drop the combining marks of the NFKD form.
+	"""
+	decomposed = unicodedata.normalize('NFKD', word.lower())
+	return ''.join(char for char in decomposed if not unicodedata.combining(char))
+
+
+def truncated_word_must(text, fold=False):
 	"""Build word-by-word AND clauses for a truncated (wildcard) quick query.
 
 	Reproduces the old API "palabra a palabra" semantics: each word is AND-ed
@@ -13,14 +31,101 @@ def truncated_word_must(text):
 	the rest as an exact token match. This handles non-contiguous queries like
 	'transtorno espectro au*' where intervening words ('do') are skipped, which
 	a single wildcard on the whole string (full_field) cannot do.
+
+	fold=True normalizes the wildcard words (fold_wildcard_word) so they match
+	regardless of case and accents. The plain words need nothing: 'match' runs
+	the analyzer on them already.
 	"""
 	must = []
 	for word in text.split():
 		if '*' in word:
-			must.append(Q('wildcard', term_string=word))
+			must.append(Q('wildcard', term_string=fold_wildcard_word(word) if fold else word))
 		else:
 			must.append(Q('match', term_string=word))
 	return must
+
+
+# --- ranking of the quickterm head for a wildcard query ----------------------
+#
+# The old service (srv.bvsalud.org/decsQuickTerm) ran on Lucene with classic
+# (TF-IDF) similarity. Its top-2 for a truncated query follows from that:
+#   - a plain word scores by length norm, 1/sqrt(number of tokens), stored in a
+#     single byte, so neighbouring lengths tie (3 and 4 tokens share 0.5);
+#   - a wildcard word scores a constant, ignoring length;
+#   - ties fall back to index order: Portuguese first, then record by record,
+#     the preferred term before its synonyms.
+# Elasticsearch scores with BM25 and has no field for the old index order, so
+# the head is ranked here, from the same hits as the alphabetical list.
+# See .ai/plans/006-quickterm-wildcard-old-api-compatibility.md.
+
+LANG_RANK = {'pt-br': 0, 'es': 1, 'en': 2}
+TERM_TYPE_RANK = {'descriptor': 0, 'qualifier': 1}
+
+_TOKEN = re.compile(r'\w+')
+
+
+def _float_to_byte315(value):
+	"""Lucene SmallFloat.floatToByte315: a float squeezed into one byte."""
+	bits = struct.unpack('>i', struct.pack('>f', value))[0]
+	small = bits >> (24 - 3)
+	if small <= ((63 - 15) << 3):
+		return 0 if bits <= 0 else 1
+	if small >= ((63 - 15) << 3) + 0x100:
+		return 255
+	return small - ((63 - 15) << 3)
+
+
+def _byte315_to_float(byte):
+	"""Lucene SmallFloat.byte315ToFloat, the inverse of _float_to_byte315."""
+	if byte == 0:
+		return 0.0
+	bits = ((byte & 0xff) << (24 - 3)) + ((63 - 15) << 24)
+	return struct.unpack('>f', struct.pack('>i', bits))[0]
+
+
+def classic_length_norm(term_string):
+	"""Lucene classic length norm of a term, as the old index stored it.
+
+	Tokens are counted with \\w+, close to the standard tokenizer (both split on
+	hyphens and punctuation).
+	"""
+	tokens = len(_TOKEN.findall(term_string)) or 1
+	return _byte315_to_float(_float_to_byte315(1 / math.sqrt(tokens)))
+
+
+def rank_wildcard_head(hits, text, size=2):
+	"""The top `size` terms of a wildcard quick search, ranked like the old API.
+
+	:param hits: raw hits, as fetch_quick_hits() returns them
+	:param text: the query, with '*' wildcards
+	:return: up to `size` items in the quick_items() shape, without duplicates
+	"""
+	# the length norm only takes part when a plain word is scored
+	scored = any('*' not in word for word in text.split())
+
+	def key(hit):
+		return (
+			-classic_length_norm(hit['term_string']) if scored else 0,
+			LANG_RANK.get(hit['language_code'], len(LANG_RANK)),
+			TERM_TYPE_RANK.get(hit['term_type'], len(TERM_TYPE_RANK)),
+			hit['identifier'],
+			hit['record_preferred_term'] != 'Y',
+			hit['term_id'],
+		)
+
+	# dedup as we go and stop at `size`: the hits can run to thousands
+	head = []
+	seen = set()
+	for hit in sorted(hits, key=key):
+		item = _quick_item(hit)
+		item_key = _item_key(item)
+		if item_key in seen:
+			continue
+		seen.add(item_key)
+		head.append(item)
+		if len(head) == size:
+			break
+	return head
 
 
 def get_search_q(op_prefix, text, op=None, status=None, lang_code=None, ths=None):
@@ -148,8 +253,9 @@ def get_search_q(op_prefix, text, op=None, status=None, lang_code=None, ths=None
 		"""
 
 		if text.find('*') >= 0 :
-			# truncated search, word by word (see truncated_word_must)
-			must_words = truncated_word_must(text)
+			# truncated search, word by word (see truncated_word_must), with the
+			# wildcard words folded so the search ignores case and accents
+			must_words = truncated_word_must(text, fold=True)
 		else:
 			must_words = [Q('match', term_string={"query": text, "operator": "AND"})]
 
@@ -267,54 +373,95 @@ def execute_simple_search(simple_search):
 	# raise Http404(result)
 	return result
 
-def execute_quick_search(simple_search, sort=None, top_sorted=False):
+def fetch_quick_hits(simple_search):
+	"""
+	Ejecuta la busqueda alfabetica de la opcion 'quick' y devuelve cada hit, en orden, con los campos que
+	necesitan tanto el listado alfabetico (quick_items) como el ranking del top-2 de una busqueda truncada
+	(rank_wildcard_head). Es el unico punto de contacto con ElasticSearch de una busqueda truncada.
+
+	:param simple_search: diccionario con llaves 'index', 'query'. Resultado de la funcion get_search_q
+	:return: listado de diccionarios con llaves 'identifier', 'term_type', 'term_string', 'language_code',
+					'record_preferred_term', 'term_id' (pk del termino), ordenado por term_string.sort
+	"""
+	# sort on case-sensitive keyword (no normalizer) to match old API byte order
+	s = Search(index=simple_search['index']).query(simple_search['query']).sort({'term_string.sort':'asc'}).extra(size=1000)
+	total = s.count()
+	s = s[0:total]  # obtener todos para que salga bien 'total' de resultados
+
+	response = s.execute()
+
+	hits = []
+	for hit in response:
+		hits.append({
+			'identifier': hit.identifier_concept.identifier.pk,
+			'term_type': 'descriptor' if hit.meta.index == 'descriptor_term' else 'qualifier',
+			'term_string': hit.term_string,
+			'language_code': hit.language_code,
+			'record_preferred_term': hit.record_preferred_term,
+			'term_id': int(hit.meta.id),
+		})
+
+	return hits
+
+
+def _quick_item(hit):
+	"""Un item de la respuesta: {'identifier', 'term_type', 'term_string'}."""
+	return {'identifier': hit['identifier'],
+	        'term_type': hit['term_type'],
+	        'term_string': hit['term_string'],
+	        }
+
+
+def _item_key(item):
+	"""Llave hashable de un item, para descartar repetidos en tiempo lineal."""
+	return (item['identifier'], item['term_type'], item['term_string'])
+
+
+def quick_items(hits):
+	"""
+	Reduce los hits de fetch_quick_hits a los items de la respuesta, sin repetidos y en el mismo orden.
+
+	:return: listado de diccionarios con llaves {'identifier', 'term_type', 'term_string'}
+	"""
+	items = []
+	seen = set()
+	for hit in hits:
+		item = _quick_item(hit)
+
+		#No devolver los repetidos (un set: 'item not in items' era cuadratico)
+		item_key = _item_key(item)
+		if item_key not in seen:
+			seen.add(item_key)
+			items.append(item)
+
+	return items
+
+
+def execute_quick_search(simple_search, sort=None):
 	"""
 	Ejecuta una busqueda en ElasticSearch y devuelve los terminos preferidos y sinonimos encontrados en diferentes indices.
-	Se utiliza en opcion 'quick'. 
+	Se utiliza en opcion 'quick' para busquedas sin truncamiento; una busqueda truncada usa fetch_quick_hits.
 
 	:param simple_search: diccionario con llaves 'index', 'query'; Indices donde buscar, ctdad de terminos a devolver
 					 y consulta a ejecutar expresada con Q(). Resultado de la funcion get_search_q
+	:param sort: None para los 2 terminos mas relevantes, cualquier otro valor para el listado alfabetico completo
 	:return: listado de terminos preferidos y sinonimos que satisfacen la busqueda, como diccionario con llaves {'identifier', 'term_type', 'term_string'},
 					'identifier': id del descriptor o calificador, 'term_type': tipo de termino, descriptor o calificador,
 					'term_string': texto del termino
 	"""
-	if sort == None:
-		s = Search(index=simple_search['index']).query(simple_search['query']).extra(size=2)
-		if top_sorted:
-			# A wildcard top-2 query is score-flat, so ES returns an arbitrary
-			# order. The old API ranks the preferred term first, then
-			# alphabetically (case-sensitive byte order); reproduce that so the
-			# top-2 deterministically match the old API.
-			s = s.sort(
-				{'record_preferred_term': 'desc'},  # 'Y' before 'N'
-				{'term_string.sort': 'asc'},
-			)
-	else: # sort on case-sensitive keyword (no normalizer) to match old API byte order
-		s = Search(index=simple_search['index']).query(simple_search['query']).sort({'term_string.sort':'asc'}).extra(size=1000)
-		total = s.count()
-		s = s[0:total]  # obtener todos para que salga bien 'total' de resultados
-		#raise Http404(total)
+	if sort != None:
+		return quick_items(fetch_quick_hits(simple_search))
 
+	s = Search(index=simple_search['index']).query(simple_search['query']).extra(size=2)
 	response = s.execute()
 
-	items = []
-	for hit in response:
-		if hit.meta.index == 'descriptor_term':
-			item = {'identifier': hit.identifier_concept.identifier.pk,
-			        'term_type': 'descriptor',
-			        'term_string': hit.term_string,
-			        }
-		else:
-			item = {'identifier': hit.identifier_concept.identifier.pk,
-			        'term_type': 'qualifier',
-			        'term_string': hit.term_string,
-			        }
-
-		#No devolver los repetidos
-		if item not in items:
-			items.append(item)
-
-	return items
+	return quick_items(
+		{'identifier': hit.identifier_concept.identifier.pk,
+		 'term_type': 'descriptor' if hit.meta.index == 'descriptor_term' else 'qualifier',
+		 'term_string': hit.term_string,
+		 }
+		for hit in response
+	)
 
 def complex_search(list_in, status, lang_code, ths, last_op=None):
 	"""
