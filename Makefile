@@ -77,6 +77,22 @@ dev_test_live:
 		       python /scripts/wait_for_api.py && \
 		       python manage.py test api.tests.test_live --settings=decs_api.settings_test'
 
+## quickterm vs the old srv.bvsalud.org/decsQuickTerm, through a server started in
+## the container from the working tree (real MySQL + Elasticsearch). Arguments go
+## through DIFF_ARGS, e.g.
+##   make dev_diff_quickterm DIFF_ARGS="--corpus wildcard --summary"
+##   make dev_diff_quickterm DIFF_ARGS="--queries 'febre a*' covid"
+## exits non-zero when any query differs
+dev_diff_quickterm:
+	@docker compose -f $(COMPOSE_FILE_DEV) run --rm --no-deps -T \
+		-e DJANGO_ALLOWED_HOSTS=localhost -e DIFF_ARGS="$(DIFF_ARGS)" \
+		-v $(CURDIR)/scripts:/scripts decs_api_app \
+		sh -c 'python manage.py runserver 0.0.0.0:8000 --noreload >/tmp/server.log 2>&1 & \
+		       python /scripts/wait_for_api.py && \
+		       eval "set -- $$DIFF_ARGS" && \
+		       python /scripts/diff_quickterm.py \
+		         --new-base http://localhost:8000/api/thesaurus/quickterm/ "$$@"'
+
 ## parity: diff two deployments, XML and JSON, with no test runner involved.
 ## Not part of the suite — pass arguments through PARITY_ARGS, e.g.
 ##   make dev_test_parity PARITY_ARGS="--base-a https://decs-api.teste.bvsalud.org --relaxed"

@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Layer 2 — /api/thesaurus/quickterm/.
 
-The quick search runs two Elasticsearch queries per request: the top 2 most
-relevant terms, then the alphabetical list. Both are faked here, so what is
-under test is how the resource combines, truncates and renders them.
+A plain quick search runs two Elasticsearch queries per request: the top 2
+most relevant terms, then the alphabetical list. A truncated (wildcard) one
+runs a single query and ranks its top 2 from the same hits. The searches are
+faked here, so what is under test is how the resource combines, ranks,
+truncates and renders them.
 """
 
 from api.tests.support import (
@@ -12,6 +14,7 @@ from api.tests.support import (
 	SEROTONIN,
 	EndpointTestCase,
 	quick_hit,
+	raw_hit,
 )
 
 
@@ -144,8 +147,53 @@ class QuickTermSearchTest(EndpointTestCase):
 	def test_a_dollar_sign_is_accepted_as_the_wildcard(self):
 		self.get_quickterm(query='muscul$')
 
-		self.assertEqual(self.es.quick_query(1)['bool']['must'],
+		self.assertEqual(self.es.fetch_query(0)['bool']['must'],
 		                 [{'wildcard': {'term_string': 'muscul*'}}])
+
+
+class QuickTermWildcardTest(EndpointTestCase):
+	"""A truncated query: one search, a ranked top 2, then the alphabetical list."""
+
+	def test_the_top_two_and_the_list_come_from_the_same_hits(self):
+		self.es.quick_hits = [
+			raw_hit(POISONING, term_type='qualifier', term_id=3),
+			raw_hit(MUSCLES, term_id=1),
+			raw_hit(SEROTONIN, term_id=2),
+		]
+
+		root = self.xml(self.get_quickterm(query='s*'))
+
+		# wildcard only: no length norm, so descriptors by identifier lead and
+		# the qualifier, which ties with them, comes after
+		self.assertEqual(root.xpath('//item/@term'), [
+			MUSCLES['pt'], SEROTONIN['pt'],
+			'/' + POISONING['pt'], MUSCLES['pt'], SEROTONIN['pt'],
+		])
+
+	def test_the_search_carries_the_request_parameters(self):
+		self.get_quickterm(query='muscul*', lang='en', ths='2', status='0')
+
+		self.assertEqual(self.es.fetch_calls[0]['index'], ['descriptor_term', 'qualifier_term'])
+		self.assertEqual(self.es.fetch_query(0)['bool']['filter'], [
+			{'term': {'status': '0'}},
+			{'term': {'language_code': 'en'}},
+			{'term': {'term_thesaurus': '2'}},
+		])
+
+	def test_without_a_language_spanish_from_spain_is_excluded(self):
+		self.get_quickterm(query='muscul*')
+
+		self.assertEqual(self.es.fetch_query(0)['bool']['must_not'],
+		                 [{'match': {'language_code': 'es-es'}}])
+
+	def test_count_truncates_the_top_two_and_the_list_together(self):
+		self.es.quick_hits = [raw_hit(MUSCLES, term_id=1), raw_hit(SEROTONIN, term_id=2)]
+
+		root = self.xml(self.get_quickterm(query='s*', count='3'))
+
+		self.assertEqual(len(root.xpath('//item')), 3)
+		self.assertEqual(root.xpath('//Result/@count'), ['3'])
+		self.assertEqual(root.xpath('//Result/@total'), ['4'])
 
 
 class QuickTermCharacterizationTest(EndpointTestCase):
@@ -169,17 +217,51 @@ class QuickTermCharacterizationTest(EndpointTestCase):
 
 		self.assertEqual(response.status_code, 500)
 
-	def test_the_page_size_of_one_request_leaks_into_the_next(self):
-		# thesaurus_quickterm_api.py:128-131 assigns self._meta.limit on the
-		# resource, which every later request shares. A request that searches
-		# nothing never reassigns it, so it reports the previous request's size.
+
+class QuickTermPageSizeTest(EndpointTestCase):
+	"""count is applied per request (plan 006).
+
+	It used to be written on the resource's _meta, which every request shares:
+	one request's size leaked into the next, and an empty result reported
+	count="1000" because tastypie reads a limit of 0 as max_limit.
+	"""
+
+	def test_the_page_size_of_one_request_does_not_leak_into_the_next(self):
 		self.es.quick_results = [[quick_hit(MUSCLES)], [quick_hit(SEROTONIN)]]
 		self.get_quickterm(query='mus', count='1')
 
 		root = self.xml(self.get_quickterm(lang='pt'))
 
 		self.assertEqual(root.xpath('//item'), [])
-		self.assertEqual(root.xpath('//Result/@count'), ['1'])
+		self.assertEqual(root.xpath('//Result/@count'), ['0'])
+
+	def test_an_empty_result_reports_a_count_of_zero(self):
+		root = self.xml(self.get_quickterm(query='zzzxxq'))
+
+		self.assertEqual(root.xpath('//item'), [])
+		self.assertEqual(root.xpath('//Result/@count'), ['0'])
+		self.assertEqual(root.xpath('//Result/@total'), ['0'])
+
+	def test_an_empty_json_result_reports_a_limit_of_zero(self):
+		payload = self.json(self.get_quickterm(query='zzzxxq', format='json'))
+
+		self.assertEqual(payload['meta']['limit'], 0)
+		self.assertEqual(payload['objects'], [])
+
+	def test_a_negative_count_is_a_bad_request(self):
+		self.es.quick_results = [[quick_hit(MUSCLES)], [quick_hit(SEROTONIN)]]
+
+		response = self.get_quickterm(query='mus', count='-1')
+
+		self.assertEqual(response.status_code, 400)
+
+	def test_a_count_of_zero_returns_every_item(self):
+		self.es.quick_results = [[quick_hit(MUSCLES)], [quick_hit(SEROTONIN)]]
+
+		root = self.xml(self.get_quickterm(query='mus', count='0'))
+
+		self.assertEqual(len(root.xpath('//item')), 2)
+		self.assertEqual(root.xpath('//Result/@count'), ['2'])
 
 
 class QuickTermFormatTest(EndpointTestCase):

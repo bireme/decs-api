@@ -122,3 +122,24 @@ class LiveQuickTermTest(LiveTestCase):
 		second = self.get('/api/thesaurus/quickterm/', query='muscul*')
 
 		self.assertEqual(first.xpath('//item/@term')[:2], second.xpath('//item/@term')[:2])
+
+	def test_a_truncated_query_leads_with_the_old_api_top_two(self):
+		# plan 006: srv.bvsalud.org/decsQuickTerm leads 'febre a*' with these two
+		root = self.get('/api/thesaurus/quickterm/', query='febre a*')
+
+		self.assertEqual(root.xpath('//item/@term')[:2], ['Febre Aparente', 'Febre Aftosa'])
+
+	def test_a_truncated_query_ignores_case(self):
+		# plan 006: a wildcard word used to be matched case-sensitively
+		expected = self.get('/api/thesaurus/quickterm/', query='febre a*').xpath('//item/@term')
+
+		self.assertTrue(expected)
+		for query in ('Febre A*', 'FEBRE A*', 'febre A*'):
+			self.assertEqual(self.get('/api/thesaurus/quickterm/', query=query).xpath('//item/@term'),
+			                 expected, query)
+
+	def test_an_empty_result_reports_a_count_of_zero(self):
+		root = self.get('/api/thesaurus/quickterm/', query='zzzxxq')
+
+		self.assertEqual(root.xpath('//item'), [])
+		self.assertEqual(root.xpath('//Result/@count'), ['0'])
